@@ -1097,18 +1097,33 @@ def eigh(input, UPLO="L", *, out=None):
 
 
 def cholesky(input, *, upper=False, out=None):
-    """``torch.linalg.cholesky(input, *, upper=False, out=None)``."""
+    """Torch-compatible eager cholesky with input-time value semantics."""
+    import numpy as np
+    import jittor as jt
+    from ...tensor_state import compatibility_owner
     import jittor.linalg as native_linalg
     from jittor._core.dtypes import dtype_name
-    L = native_linalg.cholesky(input)
-    res = L.transpose(-2, -1) if upper else L
-    if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
-        res = res.conj()
-    if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.resize_(res.shape)
-        return out.copy_(res)
-    return res
+
+    try:
+        L = native_linalg.cholesky(input)
+        res = L.transpose(-2, -1) if upper else L
+        if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
+            res = res.conj()
+        if out is not None:
+            if tuple(out.shape) != tuple(res.shape):
+                out.resize_(res.shape)
+            result = out.copy_(res)
+        else:
+            result = res
+
+        # Torch's linalg API is eager. Materialize without detach() so the
+        # result's autograd history remains live and a later in-place write to
+        # the source cannot change what this call returns.
+        result.sync(False, False)
+        return result
+    except np.linalg.LinAlgError as exc:
+        # Translate only NumPy's positive-definiteness failure.
+        raise compatibility_owner(jt)._C._LinAlgError(str(exc)) from exc
 
 
 def cholesky_inverse(input, upper=False, *, out=None):
