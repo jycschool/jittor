@@ -388,6 +388,7 @@ static VarPtr ready_storage_alias_var_impl(Var* original, std::shared_ptr<uint64
     // Share mutation detection, not trainability or the source graph's owner.
     ready->autograd_alias = std::make_shared<AutogradAliasState>();
     ready->autograd_alias->version = move(alias_version);
+    ready->autograd_alias->physical_window = physical_window;
     ready->autograd_alias->creation_version = *ready->autograd_alias->version;
     // Complete only this new inputless leaf. Original nodes remain untouched.
     ready->finish_pending_liveness();
@@ -3660,6 +3661,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         return value;
     };
     Var* allocation = nullptr;
+    bool write_through_window = false;
     {
         std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
         if (async_exec_inflight.load(std::memory_order_acquire) != 0)
@@ -3709,7 +3711,25 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
                 || prod->is_op(op_ids::array());
             if (!fresh_prod) return false;
         } else if (!capturing_step) {
-            if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
+            if (allocation->flag(VarFlags::_kept)) return false;
+            if (allocation->share_next) {
+                // A materialized physical window observes this allocation and
+                // both version counters directly. An arbitrary shared tensor
+                // may instead own a pending read or a different version.
+                if (target_backend != BackendId::Cuda || root != this || keep_graph
+                        || !allocation->autograd_alias || !allocation->is_finished())
+                    return false;
+                const auto version = allocation->peek_storage_version();
+                if (!version) return false;
+                for (Var* peer = allocation->share_next; peer != allocation; peer = peer->share_next) {
+                    if (!peer->autograd_alias || !peer->autograd_alias->physical_window
+                            || peer->autograd_alias->version != allocation->autograd_alias->version
+                            || peer->peek_storage_version() != version || peer->flag(VarFlags::_kept)
+                            || !peer->is_finished() || peer->input() || !peer->_outputs.empty())
+                        return false;
+                }
+                write_through_window = true;
+            }
             if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
                 return false;
             for (Op* reader : allocation->outputs())
@@ -3809,7 +3829,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (root != this) ensure_autograd_alias();
     }
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
-    if (hip_slice && !capturing_step) {
+    if ((hip_slice && !capturing_step) || write_through_window) {
         // Submit the store while the caller still owns the result. In eager
         // mode callers may discard the target holder immediately and retain
         // only a view that shares its allocation.
