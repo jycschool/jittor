@@ -193,6 +193,10 @@ struct VarHolder {
     // provenance grandparent after `.data` replacement.
     // @pyjt(_storage_view_base_object)
     PyObject* storage_view_base_object();
+    // Walk one step up a live differentiable storage-view producer without
+    // synchronizing or mutating device state.
+    // @pyjt(_grad_storage_view_input)
+    PyObject* grad_storage_view_input();
     // Flat 1-D view starting at allocation byte offset 0 through this var's
     // storage reach (`storage_offset_bytes + storage_span_bytes()`).
     // @pyjt(_storage_flat_view)

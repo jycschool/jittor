@@ -1775,6 +1775,40 @@ static bool shares_physical_storage(Var* value, Var* base) {
     return shares_physical_storage_unlocked(value, base);
 }
 
+// A temporary _input(s) holder can replace and then clear the shortcut
+// even though the original Python tensor is still live.
+static VarHolder* live_python_holder(Var* value) {
+    auto* owner = value->holder;
+    if (owner && owner->var == value && owner->python_owner) return owner;
+    for (auto* candidate : runtime_holder_state().holders())
+        if (candidate->var == value && candidate->python_owner) return candidate;
+    return nullptr;
+}
+
+PyObject* VarHolder::grad_storage_view_input() {
+    observe_alias_history();
+    if (!var || var->grad_hook || var->flag(VarFlags::_execution_failed))
+        Py_RETURN_NONE;
+    Op* op = backward_grad_fn(var);
+    if (!op || !op->is_storage_view()
+            || op->_inputs.size() != 1 || op->_inputs[0].is_control())
+        Py_RETURN_NONE;
+    Var* src = op->_inputs[0].node->var();
+    if (!src || src == var || src->flag(VarFlags::_execution_failed)
+            || src->dtype() != var->dtype())
+        Py_RETURN_NONE;
+    // An orphaned intermediate storage view may have released its own buffer
+    // handle after eager materialization while remaining on the backward graph.
+    if ((!var->is_finished() || (var->mem_ptr && src->mem_ptr))
+            && !shares_physical_storage(var, src))
+        Py_RETURN_NONE;
+    if (auto* holder = live_python_holder(src)) {
+        Py_INCREF(holder->python_owner);
+        return holder->python_owner;
+    }
+    return to_py_object<VarHolder*>(new VarHolder(src));
+}
+
 bool VarHolder::same_step_storage(VarHolder* other) {
     Var* reference = other->var;
     if (var->shape != reference->shape || var->dtype() != reference->dtype())
