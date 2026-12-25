@@ -842,6 +842,8 @@ def compile_src(src, h, basename):
             # its storage goes away; untracking an object that was never
             # tracked is a no-op, so this is safe on the failed-tp_init path.
             untrack = "PyObject_GC_UnTrack(self);\n" if has_attr_dict else ""
+            if class_name == "VarHolder":
+                untrack += "PyObject_ClearWeakRefs(self);\n"
             func_fill = (f"int64 n = 0; (void)n;\n{untrack}"
                 f"if (!{inited_flag}) {{ {before_return} return; }}")
 
@@ -1293,6 +1295,7 @@ def compile_src(src, h, basename):
         {"tp.tp_basicsize += sizeof(uint64); // GET_INITED_FLAG slot" if has_dealloc else ""}
         tp.tp_new = PyType_GenericNew;
         tp.tp_flags = Py_TPFLAGS_DEFAULT;
+        {"tp.tp_weaklistoffset = tp.tp_basicsize; tp.tp_basicsize += sizeof(PyObject*);" if class_name == "VarHolder" else ""}
         {"tp.tp_flags |= Py_TPFLAGS_BASETYPE;" if class_name == "VarHolder" else ""}
         {gc_type_code}
         {"tp.tp_flags |= Py_TPFLAGS_HEAPTYPE; htp.ht_name = htp.ht_qualname = to_py_object<string>(tp.tp_name);"
