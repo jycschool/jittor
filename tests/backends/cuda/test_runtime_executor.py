@@ -43,3 +43,31 @@ def test_scatter_add_on_deferred_dynamic_shape_cuda():
         expected = np.array([2, 1, 2, 1], dtype=np.int32)
         np.testing.assert_array_equal(out.numpy(), expected)
         np.testing.assert_array_equal(counts.numpy(), expected)
+
+
+def test_accelerator_only_ops_rejected_when_cuda_disabled():
+    import jittor as jt
+
+    if not _test_capability.check_accelerator('cuda', backend=jt).enabled:
+        pytest.skip("CUDA runtime required")
+    with jt.flag_scope(use_cuda=1, lazy_execution=1):
+        x = jt.array(np.ones((2, 16), dtype=np.float32)).sync()
+        w = jt.array(np.ones((16,), dtype=np.float32)).sync()
+        b = jt.array(np.zeros((16,), dtype=np.float32)).sync()
+        pending = [
+            jt.nn.layer_norm(x, (16,), w, b),
+            jt.nn.rms_norm(x, w),
+            jt.nn.softmax(x, dim=-1),
+        ]
+    # Flushing a pending accelerator-only op after switching to CPU must fail
+    # cleanly instead of launching a device kernel on migrated host memory.
+    with jt.flag_scope(use_cuda=0):
+        for y in pending:
+            if y._producer_name() in ("fast_layer_norm", "fast_rms_norm", "fast_softmax"):
+                with pytest.raises(RuntimeError, match="Accelerator-only operator"):
+                    y.sync()
+    # Subsequent CUDA execution must remain healthy.
+    with jt.flag_scope(use_cuda=1):
+        z = jt.nn.layer_norm(x, (16,), w, b)
+        z.sync()
+        np.testing.assert_allclose(z.numpy(), np.zeros((2, 16), dtype=np.float32), atol=1e-5)
